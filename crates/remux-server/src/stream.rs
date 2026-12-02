@@ -2,11 +2,13 @@ use crate::ResultExt;
 use async_trait::async_trait;
 use axum::{body::Body, http::HeaderMap, response::Response};
 use axum_anyhow::ApiResult as Result;
-use futures_util::{StreamExt, TryStreamExt};
+use bytes::Bytes;
+use futures_util::{StreamExt, TryStreamExt, stream::BoxStream};
 use nutype::nutype;
 use std::{io, path::PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::{ReaderStream, StreamReader};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -828,6 +830,16 @@ impl HttpSource {
         headers: &HeaderMap,
         bound_finite_ranges: bool,
     ) -> Result<Response> {
+        self.serve_inner_with(headers, bound_finite_ranges, ReconnectPolicy::default())
+            .await
+    }
+
+    async fn serve_inner_with(
+        &self,
+        headers: &HeaderMap,
+        bound_finite_ranges: bool,
+        reconnect_policy: ReconnectPolicy,
+    ) -> Result<Response> {
         let requested_range = bound_finite_ranges
             .then(|| {
                 headers
@@ -952,9 +964,19 @@ impl HttpSource {
         if let Some((u64::MAX, _, Some(total))) = self_served {
             return Ok(range_not_satisfiable(total));
         }
+        // Resume only a plain proxied body. The self-served range path above
+        // skips into a full body, and the bounded torrent path caps its own
+        // length; neither maps a reconnect offset onto the upstream cleanly.
+        let resume = if bound_finite_ranges {
+            None
+        } else {
+            ResumePlan::from_response(upstream_status, &upstream_headers)
+        };
+        // `without_url`: the error text is logged and must not leak the
+        // tokenised upstream URL.
         let stream = upstream
             .bytes_stream()
-            .map_err(io::Error::other);
+            .map_err(|e| io::Error::other(e.without_url()));
         if let Some((start, end, total)) = self_served {
             let end = total
                 .map(|total| end.min(total.saturating_sub(1)))
@@ -1002,6 +1024,20 @@ impl HttpSource {
         }
         let body = if let Some((_, _, length)) = bounded_range {
             Body::from_stream(ReaderStream::new(StreamReader::new(stream).take(length)))
+        } else if let Some(plan) = resume {
+            Body::from_stream(resumable_body(
+                Box::pin(stream),
+                plan,
+                ReconnectSource {
+                    url: self
+                        .url
+                        .clone(),
+                    request_headers: self
+                        .request_headers
+                        .clone(),
+                },
+                reconnect_policy,
+            ))
         } else {
             Body::from_stream(stream)
         };
@@ -1049,6 +1085,275 @@ impl HttpSource {
             .or_insert(http::HeaderValue::from_static("bytes"));
 
         Ok(resp)
+    }
+}
+
+/// Byte window an upstream response promised, parsed from its headers.
+/// `end` is inclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResumePlan {
+    start: u64,
+    end: u64,
+    total: Option<u64>,
+}
+
+impl ResumePlan {
+    /// A body can be resumed only when the upstream answered 206 with a
+    /// `Content-Range` that tells us exactly which bytes it is sending. A
+    /// compressed body, a missing range or a `Content-Length` that disagrees
+    /// with it keeps the plain pass-through.
+    fn from_response(
+        status: http::StatusCode,
+        headers: &http::HeaderMap,
+    ) -> Option<Self> {
+        if status != http::StatusCode::PARTIAL_CONTENT
+            || headers.contains_key(http::header::CONTENT_ENCODING)
+        {
+            return None;
+        }
+        let plan = headers
+            .get(http::header::CONTENT_RANGE)
+            .and_then(|v| {
+                v.to_str()
+                    .ok()
+            })
+            .and_then(parse_content_range)?;
+        let length = headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| {
+                v.to_str()
+                    .ok()
+            })
+            .and_then(|v| {
+                v.parse::<u64>()
+                    .ok()
+            });
+        // A declared length that disagrees with the range is not trustworthy.
+        length
+            .is_none_or(|length| length == plan.end - plan.start + 1)
+            .then_some(plan)
+    }
+}
+
+/// Parses `bytes <start>-<end>/<total|*>`.
+fn parse_content_range(value: &str) -> Option<ResumePlan> {
+    let (range, total) = value
+        .strip_prefix("bytes ")?
+        .split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let (start, end) = (
+        start
+            .parse::<u64>()
+            .ok()?,
+        end.parse::<u64>()
+            .ok()?,
+    );
+    (end >= start).then_some(ResumePlan {
+        start,
+        end,
+        total: total
+            .parse()
+            .ok(),
+    })
+}
+
+/// Limits on re-requesting an upstream that dropped a response mid-body.
+#[derive(Debug, Clone, Copy)]
+struct ReconnectPolicy {
+    /// Consecutive failed attempts (no bytes received in between) before the
+    /// client response is aborted.
+    max_attempts: u32,
+    /// Reconnect attempts across the whole response.
+    max_reconnects: u32,
+    /// Delay before the first attempt; doubles on each consecutive one.
+    backoff: std::time::Duration,
+    /// Time allowed for the upstream to answer a reconnect request.
+    attempt_timeout: std::time::Duration,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            max_reconnects: 20,
+            backoff: std::time::Duration::from_millis(250),
+            attempt_timeout: std::time::Duration::from_secs(15),
+        }
+    }
+}
+
+/// What is needed to re-request the upstream. The URL is the configured one
+/// (not the post-redirect URL), so a redirecting resolver such as AIOStreams
+/// can hand out a fresh link. It carries secrets: never log it.
+struct ReconnectSource {
+    url: String,
+    request_headers: std::collections::HashMap<String, String>,
+}
+
+enum ReconnectError {
+    /// Worth another attempt (timeout, connect error, 5xx, 429).
+    Transient(String),
+    /// Retrying cannot help, or the bytes could not be trusted to line up.
+    Fatal(String),
+}
+
+/// Re-requests `bytes=<from>-<end>` and checks that the answer really starts
+/// at `from` of the same representation, so a splice never corrupts the file.
+async fn reconnect_upstream(
+    source: &ReconnectSource,
+    plan: &ResumePlan,
+    from: u64,
+    policy: &ReconnectPolicy,
+) -> std::result::Result<BoxStream<'static, io::Result<Bytes>>, ReconnectError> {
+    let mut req = STREAM_PROXY_CLIENT
+        .get(&source.url)
+        .header(http::header::RANGE, format!("bytes={from}-{}", plan.end));
+    for (k, v) in &source.request_headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let resp = match tokio::time::timeout(policy.attempt_timeout, req.send()).await {
+        Err(_) => return Err(ReconnectError::Transient("request timed out".into())),
+        Ok(Err(e)) => {
+            return Err(ReconnectError::Transient(
+                e.without_url()
+                    .to_string(),
+            ));
+        }
+        Ok(Ok(resp)) => resp,
+    };
+    if is_aiostreams_error_clip(resp.url()) {
+        return Err(ReconnectError::Fatal("redirected to an error clip".into()));
+    }
+    let status = resp.status();
+    if status != http::StatusCode::PARTIAL_CONTENT {
+        let msg = format!("status {status}");
+        return Err(
+            if status.is_server_error()
+                || status == http::StatusCode::TOO_MANY_REQUESTS
+                || status == http::StatusCode::REQUEST_TIMEOUT
+            {
+                ReconnectError::Transient(msg)
+            } else {
+                // Includes a 200: the upstream ignored the Range this time.
+                ReconnectError::Fatal(msg)
+            },
+        );
+    }
+    let answered = resp
+        .headers()
+        .get(http::header::CONTENT_RANGE)
+        .and_then(|v| {
+            v.to_str()
+                .ok()
+        })
+        .and_then(parse_content_range)
+        .ok_or_else(|| ReconnectError::Fatal("no usable Content-Range".into()))?;
+    if answered.start != from {
+        return Err(ReconnectError::Fatal(format!(
+            "Content-Range starts at {} instead of {from}",
+            answered.start
+        )));
+    }
+    if matches!((answered.total, plan.total), (Some(a), Some(b)) if a != b) {
+        return Err(ReconnectError::Fatal("total size changed".into()));
+    }
+    Ok(resp
+        .bytes_stream()
+        .map_err(|e| io::Error::other(e.without_url()))
+        .boxed())
+}
+
+/// Streams `first` to the client and, when the upstream errors or ends before
+/// `plan.end`, transparently re-requests the rest and carries on, so the
+/// client sees one uninterrupted response. Bytes already sent are never sent
+/// again.
+///
+/// When the reconnect budget runs out (or the upstream answers something that
+/// cannot be spliced safely) the stream yields an error rather than ending.
+/// The response advertised a `Content-Length` (or a `Content-Range`), so a
+/// clean end would present a short body as a complete one; an error makes hyper
+/// abort the connection, which every HTTP client reports as a failed transfer
+/// it can retry with a `Range` request.
+fn resumable_body(
+    first: BoxStream<'static, io::Result<Bytes>>,
+    plan: ResumePlan,
+    source: ReconnectSource,
+    policy: ReconnectPolicy,
+) -> impl futures_util::Stream<Item = io::Result<Bytes>> + Send + 'static {
+    async_stream::stream! {
+        let mut upstream = first;
+        let mut next = plan.start;
+        let mut failed_in_a_row = 0u32;
+        let mut reconnects = 0u32;
+        while next <= plan.end {
+            match upstream.next().await {
+                Some(Ok(mut chunk)) => {
+                    let remaining = plan.end - next + 1;
+                    if chunk.len() as u64 > remaining {
+                        chunk.truncate(remaining as usize);
+                    }
+                    if !chunk.is_empty() {
+                        failed_in_a_row = 0;
+                        next += chunk.len() as u64;
+                        yield Ok(chunk);
+                    }
+                    continue;
+                }
+                Some(Err(e)) => {
+                    warn!(offset = next, error = %e, "upstream stream failed mid-body");
+                }
+                None => {
+                    warn!(offset = next, "upstream stream ended before its Content-Range");
+                }
+            }
+            // Interrupted at `next`: take a fresh body from there.
+            loop {
+                if failed_in_a_row >= policy.max_attempts
+                    || reconnects >= policy.max_reconnects
+                {
+                    warn!(
+                        offset = next,
+                        attempts = failed_in_a_row,
+                        reconnects,
+                        "giving up reconnecting to upstream, aborting client response"
+                    );
+                    yield Err(io::Error::other("upstream stream interrupted"));
+                    return;
+                }
+                failed_in_a_row += 1;
+                reconnects += 1;
+                tokio::time::sleep(policy.backoff * 2u32.pow(failed_in_a_row - 1)).await;
+                match reconnect_upstream(&source, &plan, next, &policy).await {
+                    Ok(body) => {
+                        info!(
+                            offset = next,
+                            attempt = failed_in_a_row,
+                            "reconnected to upstream, resuming stream"
+                        );
+                        upstream = body;
+                        break;
+                    }
+                    Err(ReconnectError::Transient(why)) => {
+                        warn!(
+                            offset = next,
+                            attempt = failed_in_a_row,
+                            reason = %why,
+                            "upstream reconnect failed, will retry"
+                        );
+                    }
+                    Err(ReconnectError::Fatal(why)) => {
+                        warn!(
+                            offset = next,
+                            attempt = failed_in_a_row,
+                            reason = %why,
+                            "upstream reconnect unusable, aborting client response"
+                        );
+                        yield Err(io::Error::other("upstream stream interrupted"));
+                        return;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1256,10 +1561,12 @@ pub fn mime_from_path(path: &std::path::Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        HttpSource, RangeRequest, STREAM_PROXY_CLIENT, StreamDescriptor, StreamInfo,
-        TrackerUrl, is_tracker_url, mime_from_path, resolve_range,
+        HttpSource, RangeRequest, ReconnectPolicy, STREAM_PROXY_CLIENT,
+        StreamDescriptor, StreamInfo, TrackerUrl, is_tracker_url, mime_from_path,
+        resolve_range,
     };
     use axum::response::Response;
+    use futures_util::StreamExt;
     use std::path::Path;
 
     #[test]
@@ -1935,6 +2242,357 @@ mod tests {
         resp.text()
             .await
             .expect("body should drain");
+    }
+
+    /// One scripted answer from [`scripted_upstream`].
+    struct Reply {
+        status: u16,
+        content_range: Option<String>,
+        accept_ranges: bool,
+        /// Advertised `Content-Length`.
+        declared_len: usize,
+        /// Bytes actually sent before the connection is closed. Fewer than
+        /// `declared_len` simulates an upstream that drops mid-body.
+        body: Vec<u8>,
+    }
+
+    const PAYLOAD_LEN: usize = 100_000;
+
+    /// Not periodic at a power of two, so a body spliced at the wrong offset
+    /// cannot compare equal by accident.
+    fn payload() -> Vec<u8> {
+        (0..PAYLOAD_LEN)
+            .map(|i| (i % 251) as u8)
+            .collect()
+    }
+
+    /// A 206 for `payload()[from..]`, cut off after `send` bytes.
+    fn partial_reply(from: usize, send: usize) -> Reply {
+        let payload = payload();
+        Reply {
+            status: 206,
+            content_range: Some(format!(
+                "bytes {from}-{}/{PAYLOAD_LEN}",
+                PAYLOAD_LEN - 1
+            )),
+            accept_ranges: true,
+            declared_len: PAYLOAD_LEN - from,
+            body: payload[from..from
+                .saturating_add(send)
+                .min(PAYLOAD_LEN)]
+                .to_vec(),
+        }
+    }
+
+    fn error_reply(status: u16) -> Reply {
+        Reply {
+            status,
+            content_range: None,
+            accept_ranges: false,
+            declared_len: 0,
+            body: Vec::new(),
+        }
+    }
+
+    /// Raw HTTP/1.1 upstream: `script` gets the zero-based request number and
+    /// the `Range` start (0 without a `Range`) and decides the answer. Every
+    /// connection is closed after one response. Returns the URL and the
+    /// `Range` header of each request, in order.
+    async fn scripted_upstream(
+        script: impl Fn(usize, u64) -> Reply + Send + Sync + 'static,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    ) {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener
+            .local_addr()
+            .unwrap();
+        let seen: Arc<Mutex<Vec<Option<String>>>> = Default::default();
+        let script = Arc::new(script);
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener
+                    .accept()
+                    .await
+                else {
+                    return;
+                };
+                let (script, log) = (script.clone(), log.clone());
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        match socket
+                            .read(&mut buf)
+                            .await
+                        {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let range = String::from_utf8_lossy(&request)
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .starts_with("range:")
+                                .then(|| {
+                                    l[6..]
+                                        .trim()
+                                        .to_string()
+                                })
+                        });
+                    let start = range
+                        .as_deref()
+                        .and_then(super::parse_open_or_finite_range)
+                        .map_or(0, |(start, _)| start);
+                    let index = {
+                        let mut log = log
+                            .lock()
+                            .unwrap();
+                        log.push(range);
+                        log.len() - 1
+                    };
+                    let reply = script(index, start);
+                    let mut head = format!(
+                        "HTTP/1.1 {} X\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        reply.status, reply.declared_len
+                    );
+                    if reply.accept_ranges {
+                        head.push_str("Accept-Ranges: bytes\r\n");
+                    }
+                    if let Some(range) = &reply.content_range {
+                        head.push_str(&format!("Content-Range: {range}\r\n"));
+                    }
+                    head.push_str("\r\n");
+                    let _ = socket
+                        .write_all(head.as_bytes())
+                        .await;
+                    let _ = socket
+                        .write_all(&reply.body)
+                        .await;
+                    let _ = socket
+                        .shutdown()
+                        .await;
+                });
+            }
+        });
+        (format!("http://{addr}/release.mkv"), seen)
+    }
+
+    /// What the client receives: the bytes before the body ended, and whether
+    /// it ended in an error (an aborted connection) rather than cleanly.
+    async fn read_client_body(response: Response) -> (Vec<u8>, bool) {
+        let mut stream = response
+            .into_body()
+            .into_data_stream();
+        let mut received = Vec::new();
+        while let Some(chunk) = stream
+            .next()
+            .await
+        {
+            match chunk {
+                Ok(chunk) => received.extend_from_slice(&chunk),
+                Err(_) => return (received, true),
+            }
+        }
+        (received, false)
+    }
+
+    fn range_headers(range: &'static str) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::RANGE, http::HeaderValue::from_static(range));
+        headers
+    }
+
+    fn source_at(url: String) -> HttpSource {
+        HttpSource {
+            url,
+            request_headers: Default::default(),
+            response_headers: Default::default(),
+        }
+    }
+
+    fn fast_policy() -> ReconnectPolicy {
+        ReconnectPolicy {
+            backoff: std::time::Duration::from_millis(5),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_dropped_mid_stream_resumes_with_a_range_request() {
+        let (url, seen) = scripted_upstream(|index, start| match index {
+            // First answer dies 40_000 bytes in.
+            0 => partial_reply(0, 40_000),
+            _ => partial_reply(start as usize, usize::MAX),
+        })
+        .await;
+        let response = source_at(url)
+            .serve_inner(&range_headers("bytes=0-"), false)
+            .await
+            .unwrap();
+        // The client's headers describe the whole response, as before.
+        assert_eq!(response.status(), http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response.headers()[http::header::CONTENT_LENGTH],
+            PAYLOAD_LEN
+                .to_string()
+                .as_str()
+        );
+        assert_eq!(
+            response.headers()[http::header::CONTENT_RANGE],
+            format!("bytes 0-{}/{PAYLOAD_LEN}", PAYLOAD_LEN - 1).as_str()
+        );
+        let (received, aborted) = read_client_body(response).await;
+        assert!(!aborted);
+        assert!(received == payload(), "body is not byte-identical");
+        assert_eq!(
+            *seen
+                .lock()
+                .unwrap(),
+            [
+                Some("bytes=0-".to_string()),
+                Some(format!("bytes=40000-{}", PAYLOAD_LEN - 1))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_drops_and_a_transient_error_still_resume() {
+        let (url, seen) = scripted_upstream(|index, start| match index {
+            0 => partial_reply(0, 10_000),
+            // The first reconnect is refused, the second drops again.
+            1 => error_reply(503),
+            2 => partial_reply(start as usize, 20_000),
+            _ => partial_reply(start as usize, usize::MAX),
+        })
+        .await;
+        let response = source_at(url)
+            .serve_inner_with(&range_headers("bytes=0-"), false, fast_policy())
+            .await
+            .unwrap();
+        let (received, aborted) = read_client_body(response).await;
+        assert!(!aborted);
+        assert!(received == payload(), "body is not byte-identical");
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upstream_without_range_support_is_not_resumed() {
+        // 200 without `Accept-Ranges`: it never claimed to seek.
+        let (url, seen) = scripted_upstream(|_, _| Reply {
+            status: 200,
+            content_range: None,
+            accept_ranges: false,
+            declared_len: PAYLOAD_LEN,
+            body: payload()[..40_000].to_vec(),
+        })
+        .await;
+        let response = source_at(url)
+            .serve_inner_with(&http::HeaderMap::new(), false, fast_policy())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let (received, aborted) = read_client_body(response).await;
+        // Same as before the reconnect logic: the short body surfaces as a
+        // failed transfer and no second request is made.
+        assert!(aborted);
+        assert_eq!(received, payload()[..40_000]);
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnecting_is_bounded_then_the_response_aborts() {
+        for refuse in [true, false] {
+            let (url, seen) = scripted_upstream(move |index, start| match index {
+                0 => partial_reply(0, 40_000),
+                // Either refuse every reconnect, or accept it and drop at once.
+                _ if refuse => error_reply(503),
+                _ => partial_reply(start as usize, 0),
+            })
+            .await;
+            let response = source_at(url)
+                .serve_inner_with(&range_headers("bytes=0-"), false, fast_policy())
+                .await
+                .unwrap();
+            let (received, aborted) = read_client_body(response).await;
+            assert!(
+                aborted,
+                "a short body must not end cleanly (refuse={refuse})"
+            );
+            assert_eq!(received, payload()[..40_000]);
+            // The original request plus `max_attempts` reconnects.
+            assert_eq!(
+                seen.lock()
+                    .unwrap()
+                    .len(),
+                1 + fast_policy().max_attempts as usize,
+                "refuse={refuse}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_answering_the_wrong_offset_aborts_without_corruption() {
+        let (url, seen) = scripted_upstream(|index, start| match index {
+            0 => partial_reply(0, 40_000),
+            // Asked for 40_000, answers from 0: splicing would corrupt the file.
+            1 => partial_reply(0, usize::MAX),
+            _ => partial_reply(start as usize, usize::MAX),
+        })
+        .await;
+        let response = source_at(url)
+            .serve_inner_with(&range_headers("bytes=0-"), false, fast_policy())
+            .await
+            .unwrap();
+        let (received, aborted) = read_client_body(response).await;
+        assert!(aborted);
+        assert_eq!(received, payload()[..40_000]);
+        // A mismatch is not retried.
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_that_ignores_the_range_aborts_without_corruption() {
+        let (url, _) = scripted_upstream(|index, _| match index {
+            0 => partial_reply(0, 40_000),
+            _ => Reply {
+                status: 200,
+                content_range: None,
+                accept_ranges: true,
+                declared_len: PAYLOAD_LEN,
+                body: payload(),
+            },
+        })
+        .await;
+        let response = source_at(url)
+            .serve_inner_with(&range_headers("bytes=0-"), false, fast_policy())
+            .await
+            .unwrap();
+        let (received, aborted) = read_client_body(response).await;
+        assert!(aborted);
+        assert_eq!(received, payload()[..40_000]);
     }
 
     #[test]
