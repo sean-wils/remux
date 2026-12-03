@@ -105,6 +105,12 @@ pub async fn shows_episodes(
         ]);
         q.sort_order = Some(vec![api::SortOrder::Ascending]);
     }
+    if let Some(anchor) = q
+        .adjacent_to
+        .take()
+    {
+        return adjacent_episodes(state, session, q, &anchor).await;
+    }
     if let Some(start_id) = q
         .start_item_id
         .take()
@@ -161,6 +167,97 @@ pub async fn shows_episodes(
         "TotalRecordCount": items.total_count,
         "StartIndex": q.start_index.unwrap_or_default(),
     })))
+}
+
+/// Jellyfin's `adjacentTo`: the episode before the anchor, the anchor and the
+/// episode after it, in series order. Clients use it to find the next
+/// episode when one ends (Streamyfin asks with `limit=3`); paging applies to
+/// that window, not to the series.
+async fn adjacent_episodes(
+    state: AppState,
+    session: auth::AuthSession,
+    mut q: api::GetItemsQuery,
+    anchor: &str,
+) -> Result<Json<serde_json::Value>> {
+    let start_index = q
+        .start_index
+        .take()
+        .unwrap_or_default();
+    let limit = q
+        .limit
+        .take();
+    let anchor = match Uuid::parse_str(anchor.trim()) {
+        // A client that picked a version holds the version's id.
+        Ok(id) => Some(
+            crate::services::MediaResolveService::playable_item_id(
+                &state.ctx,
+                UserId(
+                    session
+                        .user
+                        .id,
+                ),
+                id,
+            )
+            .await,
+        ),
+        Err(_) => None,
+    };
+    let mut items = get_items(state.clone(), session.clone(), q, false)
+        .await?
+        .with_permissions()
+        .with_client_patches()
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
+    let window = anchor.map_or_else(Vec::new, |anchor| {
+        adjacent_window(std::mem::take(&mut items.items), anchor)
+    });
+    items.total_count = window.len() as i64;
+    items.items = window
+        .into_iter()
+        .skip(start_index as usize)
+        .take(limit.map_or(usize::MAX, |l| l as usize))
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "Items": items.serialized_items(),
+        "TotalRecordCount": items.total_count,
+        "StartIndex": start_index,
+    })))
+}
+
+/// The anchor and its neighbours in `episodes` (already in series order), or
+/// nothing when the anchor is not among them. Specials are left out unless
+/// the anchor is one, so the neighbours of a regular episode are the regular
+/// episodes around it, across season boundaries.
+fn adjacent_window(
+    episodes: Vec<api::BaseItemDto>,
+    anchor: Uuid,
+) -> Vec<api::BaseItemDto> {
+    let is_special = |e: &api::BaseItemDto| e.parent_index_number == Some(0);
+    let Some(anchor_is_special) = episodes
+        .iter()
+        .find(|e| e.id == anchor)
+        .map(is_special)
+    else {
+        return Vec::new();
+    };
+    let mut episodes: Vec<_> = episodes
+        .into_iter()
+        .filter(|e| anchor_is_special || !is_special(e))
+        .collect();
+    let Some(pos) = episodes
+        .iter()
+        .position(|e| e.id == anchor)
+    else {
+        return Vec::new();
+    };
+    let end = (pos + 2).min(episodes.len());
+    episodes.truncate(end);
+    episodes.split_off(pos.saturating_sub(1))
 }
 
 #[get("/shows/nextup")]
@@ -842,6 +939,71 @@ pub(crate) mod test {
             .await
             .unwrap();
         db
+    }
+
+    fn ep(season: i64, episode: i64) -> api::BaseItemDto {
+        api::BaseItemDto {
+            id: Uuid::new_v4(),
+            parent_index_number: Some(season),
+            index_number: Some(episode),
+            ..Default::default()
+        }
+    }
+
+    fn numbers(items: &[api::BaseItemDto]) -> Vec<(i64, i64)> {
+        items
+            .iter()
+            .map(|e| {
+                (
+                    e.parent_index_number
+                        .unwrap(),
+                    e.index_number
+                        .unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// A series in `shows_episodes` order: specials first, then by season.
+    fn series() -> Vec<api::BaseItemDto> {
+        vec![ep(0, 1), ep(0, 2), ep(1, 1), ep(1, 2), ep(2, 1), ep(2, 2)]
+    }
+
+    #[test]
+    fn adjacent_window_crosses_seasons_and_skips_specials() {
+        let eps = series();
+        let anchor = eps[3].id; // S1E2
+        assert_eq!(
+            numbers(&adjacent_window(eps, anchor)),
+            vec![(1, 1), (1, 2), (2, 1)]
+        );
+    }
+
+    #[test]
+    fn adjacent_window_at_series_edges() {
+        let eps = series();
+        let first = eps[2].id; // S1E1: specials are not its neighbours
+        let last = eps[5].id;
+        assert_eq!(
+            numbers(&adjacent_window(eps.clone(), first)),
+            vec![(1, 1), (1, 2)]
+        );
+        assert_eq!(numbers(&adjacent_window(eps, last)), vec![(2, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn adjacent_window_for_a_special_keeps_specials() {
+        let eps = series();
+        let anchor = eps[1].id; // S0E2
+        assert_eq!(
+            numbers(&adjacent_window(eps, anchor)),
+            vec![(0, 1), (0, 2), (1, 1)]
+        );
+    }
+
+    #[test]
+    fn adjacent_window_unknown_anchor_is_empty() {
+        assert!(adjacent_window(series(), Uuid::new_v4()).is_empty());
     }
 
     pub(crate) async fn insert_series_with_episodes(
